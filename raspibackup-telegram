@@ -92,7 +92,7 @@ def backup_message():
     exit_status = os.environ.get("EXIT_STATUS")
     details = result if not exit_status else f"{result}, status {exit_status}"
     return (
-        f"[raspiBackup] Raspberry Pi backup failed ({details}).\n"
+        f"[raspiBackup] ❌ Raspberry Pi backup failed ({details}).\n"
         "Check journalctl -u raspiBackup.service on the Pi."
     )
 
