@@ -84,7 +84,7 @@ def backup_message():
     if not result:
         raise ValueError("Start this report through raspiBackup.service or use --test")
     if result == "success":
-        message = "[raspiBackup] Raspberry Pi backup completed and verified on the UNAS."
+        message = "[raspiBackup] ✅ Raspberry Pi backup complete 🙂\nVerified on the UNAS."
         archive = published_archive()
         if archive:
             message += f"\nArchive: {archive}"
