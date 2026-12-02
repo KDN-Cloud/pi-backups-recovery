@@ -201,7 +201,11 @@ The history collector reads the Pi's `raspiBackup.service` journal and sends
 one summary per completed run to the existing Graylog Syslog TCP input. It
 records the outcome, any verified archive, elapsed time when the start is
 available, and whether Telegram accepted the report. Its separate systemd
-timer refreshes the dashboard history about every five minutes.
+timer refreshes the dashboard history about every five minutes. When
+`PROMETHEUS_URL` is configured, it also checks each backup's recorded
+start and finish against the standalone monitoring server's 15-second
+node-exporter scrapes. A failed scrape marks the run unreachable. Missing
+samples or gaps over 35 seconds are reported as incomplete coverage.
 
 Install the collector and units on the Pi. Set the destination in
 `/etc/default/raspibackup-dashboard` to the existing Graylog Syslog TCP input.
@@ -213,11 +217,15 @@ sudo install -m 0644 systemd/raspibackup-dashboard.service \
 sudoedit /etc/default/raspibackup-dashboard
 ```
 
-Use your actual Graylog host and port in place of this example.
+Use your actual Graylog host and port in place of this example. Set
+`PROMETHEUS_URL` to the monitoring server that scrapes the Pi as
+`job="node-exporters",server="raspberry-pi4"`. It supplies the readings
+for the reachability panel and scheduled backup alert.
 
 ```ini
 GRAYLOG_HOST=graylog.example.net
 GRAYLOG_PORT=5140
+PROMETHEUS_URL=http://prometheus.example.net:9091
 ```
 
 Check the journal summary locally, then start the collector and enable its
@@ -225,6 +233,8 @@ timer.
 
 ```bash
 sudo /usr/local/libexec/raspibackup-dashboard --dry-run
+sudo /usr/local/libexec/raspibackup-dashboard --dry-run --check-probes \
+    --prometheus-url http://prometheus.example.net:9091
 sudo systemd-analyze verify /etc/systemd/system/raspibackup-dashboard.service \
     /etc/systemd/system/raspibackup-dashboard.timer
 sudo systemctl daemon-reload
@@ -234,11 +244,12 @@ sudo journalctl -u raspibackup-dashboard.service -n 15 --no-pager
 ```
 
 On its first run, the collector backfills completed runs from the last
-45 days that are still in the Pi's journal. It keeps published run IDs in
-`/var/lib/raspibackup-dashboard/published.json`. Preserve that file when
-reconnecting to the same Graylog history. If the Graylog index is rebuilt
-without those records, move the state file aside before running the collector
-again to replay the available journal history.
+45 days that are still in the Pi's journal. It keeps separate published run
+IDs for summaries and reachability in `published.json` and
+`reachability.json` under `/var/lib/raspibackup-dashboard/`. Preserve both
+files when reconnecting to the same Graylog history. If the corresponding
+records are lost in an index rebuild, move the affected state file aside
+before running the collector to replay the available journal history.
 
 Import the dashboard and select the Graylog OpenSearch data source on the
 Grafana side. [Raspberry Pi 4 dashboard restore instructions](https://git.kf7.dev/ak/grafana-homelab/src/branch/main/README.md#raspberry-pi-4)

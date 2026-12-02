@@ -4,12 +4,16 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import math
+import os
 from pathlib import Path
 import re
 import socket
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlencode, urlsplit
+from urllib.request import urlopen
 
 
 UNIT = "raspiBackup.service"
@@ -21,6 +25,9 @@ ARCHIVE = re.compile(
 )
 FAILED = re.compile(r"raspiBackup\.service: Failed with result '([a-z-]+)'\.")
 STATE = Path("/var/lib/raspibackup-dashboard/published.json")
+REACHABILITY_STATE = STATE.with_name("reachability.json")
+PROBE = 'up{job="node-exporters",server="raspberry-pi4"}'
+MAX_PROBE_GAP = 35
 
 
 def read_runs():
@@ -81,15 +88,85 @@ def status_line(run):
     return severity, " · ".join(items)
 
 
-def save_state(published):
-    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False) as file:
+def save_state(published, path=STATE):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
         staging = Path(file.name)
         try:
             json.dump(published, file)
             file.flush()
-            staging.replace(STATE)
+            staging.replace(path)
         finally:
             staging.unlink(missing_ok=True)
+
+
+def reachability(result, start, end):
+    """Classify original scrape samples within the recorded journal interval."""
+    if len(result) != 1:
+        return "CoverageGap", 0, 0
+    samples = sorted(
+        (float(stamp), float(value)) for stamp, value in result[0]["values"]
+        if start <= float(stamp) <= end
+    )
+    failed = sum(value == 0 for _, value in samples)
+    if failed:
+        return "Unreachable", len(samples), failed
+    boundaries = [start, *(stamp for stamp, _ in samples), end]
+    if (
+        not samples or any(value != 1 for _, value in samples)
+        or any(right - left > MAX_PROBE_GAP for left, right in zip(boundaries, boundaries[1:]))
+    ):
+        return "CoverageGap", len(samples), 0
+    return "Online", len(samples), 0
+
+
+def probe_run(endpoint, run):
+    if "start" not in run or run["start"] >= run["end"]:
+        return "CoverageGap", 0, 0
+    start = run["start"] / 1_000_000
+    end = run["end"] / 1_000_000
+    interval = math.ceil(end - start) + 1
+    query = urlencode({"query": f"{PROBE}[{interval}s]", "time": f"{end:.6f}"})
+    with urlopen(f"{endpoint.rstrip('/')}/api/v1/query?{query}", timeout=5) as response:
+        payload = json.load(response)
+    if payload.get("status") != "success" or payload["data"]["resultType"] != "matrix":
+        raise ValueError("Unexpected Prometheus probe response")
+    return reachability(payload["data"]["result"], start, end)
+
+
+def send_summary(destination, port, stamp, invocation, severity, message):
+    date = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc).isoformat(timespec="milliseconds")
+    packet = f"<{128 + severity}>1 {date} raspberrypi raspibackup-dashboard - {invocation} - {message}\n"
+    with socket.create_connection((destination, port), timeout=5) as connection:
+        connection.sendall(packet.encode())
+
+
+def publish_reachability(args, runs, live_ids):
+    published = json.loads(REACHABILITY_STATE.read_text()) if REACHABILITY_STATE.exists() else {}
+    published = {invocation: True for invocation in published if invocation in live_ids}
+    count = 0
+    for stamp, invocation, run in runs:
+        if invocation in published:
+            continue
+        verdict, probes, failed = probe_run(args.prometheus_url, run)
+        scheduled = datetime.fromtimestamp(run.get("start", 0) / 1_000_000, timezone.utc).astimezone()
+        slot = "Scheduled" if scheduled.hour == 3 and scheduled.minute < 15 else "Other"
+        if "failure" in run:
+            outcome = "Failed"
+        elif "archive" in run:
+            outcome = "Verified"
+        else:
+            outcome = "Unverified"
+        code = {"Online": 3, "CoverageGap": 2, "Unreachable": 1}[verdict]
+        message = (
+            f"RPiBackupReachability · {verdict} {code} · Probes {probes} · "
+            f"Failed probes {failed} · Slot {slot} · Outcome {outcome}"
+        )
+        send_summary(args.destination, args.port, stamp, invocation, 6, message)
+        published[invocation] = True
+        save_state(published, REACHABILITY_STATE)
+        count += 1
+    if count:
+        print(f"Published {count} backup reachability results to Graylog")
 
 
 def main():
@@ -97,14 +174,24 @@ def main():
     parser.add_argument("--destination")
     parser.add_argument("--port", type=int, default=5140)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--prometheus-url", default=os.environ.get("PROMETHEUS_URL"))
+    parser.add_argument("--check-probes", action="store_true")
     args = parser.parse_args()
     if not args.dry_run and not args.destination:
         parser.error("--destination is required to publish")
+    if args.prometheus_url:
+        url = urlsplit(args.prometheus_url)
+        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
+            parser.error("--prometheus-url must be a base HTTP(S) URL without credentials")
+    if args.check_probes and (not args.dry_run or not args.prometheus_url):
+        parser.error("--check-probes requires --dry-run and --prometheus-url")
     runs = read_runs()
     if args.dry_run:
         for stamp, _, run in runs:
             date = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc)
             print(date.isoformat(), status_line(run)[1])
+            if args.check_probes:
+                print(date.isoformat(), *probe_run(args.prometheus_url, run))
         return
     published = json.loads(STATE.read_text()) if STATE.exists() else {}
     live_ids = {invocation for _, invocation, _ in runs}
@@ -114,15 +201,14 @@ def main():
         if invocation in published:
             continue
         severity, message = status_line(run)
-        date = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc).isoformat(timespec="milliseconds")
-        packet = f"<{128 + severity}>1 {date} raspberrypi raspibackup-dashboard - {invocation} - {message}\n"
-        with socket.create_connection((args.destination, args.port), timeout=5) as connection:
-            connection.sendall(packet.encode())
+        send_summary(args.destination, args.port, stamp, invocation, severity, message)
         published[invocation] = True
         save_state(published)
         count += 1
     if count:
         print(f"Published {count} backup run summaries to Graylog")
+    if args.prometheus_url:
+        publish_reachability(args, runs, live_ids)
 
 
 if __name__ == "__main__":
