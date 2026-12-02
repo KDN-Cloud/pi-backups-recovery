@@ -66,6 +66,8 @@ Review the target and snapshot shown by raspiBackup before confirming.
   [Telegram completion reports](README.md#telegram-completion-reports) and
   [failure email](README.md#failure-email), then verify the next backup in
   the service journal.
+- Verify the [Grafana backup history collector](README.md#grafana-backup-history)
+  is configured on the restored Pi if you use the dashboard.
 
 The initial live test verified the archive checksum, found a readable boot
 image and partition layout, started the archived PostgreSQL and MariaDB

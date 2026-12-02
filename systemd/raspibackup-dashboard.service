@@ -1,0 +1,18 @@
+[Unit]
+Description=Publish Raspberry Pi backup summaries to Graylog
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=GRAYLOG_PORT=5140
+EnvironmentFile=/etc/default/raspibackup-dashboard
+ExecStart=/usr/local/libexec/raspibackup-dashboard --destination ${GRAYLOG_HOST} --port ${GRAYLOG_PORT}
+StateDirectory=raspibackup-dashboard
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=2min

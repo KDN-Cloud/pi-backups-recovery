@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""Publish summaries of this Pi's backup runs to the existing Graylog input."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+UNIT = "raspiBackup.service"
+START = "7d4958e842da4a758f6c1cdc7b36dcc5"
+FINISHED = "39f53479d3a045ac8e11786248231fbf"
+ARCHIVE = re.compile(
+    r"Verified backup published: /mnt/unas_backups/raspberrypi-online/"
+    r"(online-[0-9]{8}-[0-9]{6})"
+)
+FAILED = re.compile(r"raspiBackup\.service: Failed with result '([a-z-]+)'\.")
+STATE = Path("/var/lib/raspibackup-dashboard/published.json")
+
+
+def read_runs():
+    command = [
+        "/usr/bin/journalctl", "--unit", UNIT, "--since", "45 days ago",
+        "--output", "json", "--no-pager", "--quiet",
+    ]
+    journal = subprocess.run(command, check=True, capture_output=True, text=True, timeout=15)
+    runs = {}
+    for line in journal.stdout.splitlines():
+        entry = json.loads(line)
+        stamp = int(entry["__REALTIME_TIMESTAMP"])
+        message = entry.get("MESSAGE", "")
+        if not isinstance(message, str):
+            continue
+        invocation = entry.get("_SYSTEMD_INVOCATION_ID") or entry.get("INVOCATION_ID", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", invocation):
+            continue
+        run = runs.setdefault(invocation, {})
+        if entry.get("UNIT") == UNIT and entry.get("SYSLOG_IDENTIFIER") == "systemd":
+            if entry.get("MESSAGE_ID") == START:
+                run["start"] = stamp
+            elif entry.get("MESSAGE_ID") == FINISHED and entry.get("JOB_RESULT") == "done":
+                run["end"] = stamp
+            elif failure := FAILED.fullmatch(message):
+                run["failure"] = failure[1]
+                run["end"] = stamp
+        if entry.get("SYSLOG_IDENTIFIER") == "raspibackup-online" and (match := ARCHIVE.fullmatch(message)):
+            run["archive"] = match[1]
+        if entry.get("SYSLOG_IDENTIFIER") == "raspibackup-telegram" and message == "Telegram accepted the raspiBackup report":
+            run["telegram"] = True
+    return sorted(
+        ((run["end"], invocation, run) for invocation, run in runs.items() if "end" in run),
+        key=lambda value: value[0],
+    )
+
+
+def status_line(run):
+    if "failure" in run:
+        code = "RPiBackupFailed"
+        message = f"FAILED ({run['failure']})"
+        severity = 3
+    elif "archive" in run:
+        code = "RPiBackupVerified"
+        message = "VERIFIED on UNAS"
+        severity = 6
+    else:
+        code = "RPiBackupUnverified"
+        message = "UNVERIFIED (archive publication not recorded)"
+        severity = 4
+    items = [code, message]
+    if "archive" in run:
+        items.append(f"Archive {run['archive']}")
+    if "start" in run and run["end"] >= run["start"]:
+        seconds = (run["end"] - run["start"]) // 1_000_000
+        items.append(f"Duration {seconds // 60}m {seconds % 60:02}s")
+    items.append("Telegram accepted" if run.get("telegram") else "Telegram unconfirmed")
+    return severity, " · ".join(items)
+
+
+def save_state(published):
+    with tempfile.NamedTemporaryFile(mode="w", dir=STATE.parent, delete=False) as file:
+        staging = Path(file.name)
+        try:
+            json.dump(published, file)
+            file.flush()
+            staging.replace(STATE)
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--destination")
+    parser.add_argument("--port", type=int, default=5140)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if not args.dry_run and not args.destination:
+        parser.error("--destination is required to publish")
+    runs = read_runs()
+    if args.dry_run:
+        for stamp, _, run in runs:
+            date = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc)
+            print(date.isoformat(), status_line(run)[1])
+        return
+    published = json.loads(STATE.read_text()) if STATE.exists() else {}
+    live_ids = {invocation for _, invocation, _ in runs}
+    published = {invocation: True for invocation in published if invocation in live_ids}
+    count = 0
+    for stamp, invocation, run in runs:
+        if invocation in published:
+            continue
+        severity, message = status_line(run)
+        date = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc).isoformat(timespec="milliseconds")
+        packet = f"<{128 + severity}>1 {date} raspberrypi raspibackup-dashboard - {invocation} - {message}\n"
+        with socket.create_connection((args.destination, args.port), timeout=5) as connection:
+            connection.sendall(packet.encode())
+        published[invocation] = True
+        save_state(published)
+        count += 1
+    if count:
+        print(f"Published {count} backup run summaries to Graylog")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Backup dashboard publisher failed: {error}", file=sys.stderr)
+        sys.exit(1)

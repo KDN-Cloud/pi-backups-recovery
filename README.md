@@ -194,3 +194,51 @@ test message through the configured route.
 ```bash
 sudo /usr/local/sbin/raspibackup-failure-mail 1 --test
 ```
+
+## Grafana backup history
+
+The history collector reads the Pi's `raspiBackup.service` journal and sends
+one summary per completed run to the existing Graylog Syslog TCP input. It
+records the outcome, any verified archive, elapsed time when the start is
+available, and whether Telegram accepted the report. Its separate systemd
+timer refreshes the dashboard history about every five minutes.
+
+Install the collector and units on the Pi. Set the destination in
+`/etc/default/raspibackup-dashboard` to the existing Graylog Syslog TCP input.
+
+```bash
+sudo install -D -m 0755 raspibackup-dashboard /usr/local/libexec/raspibackup-dashboard
+sudo install -m 0644 systemd/raspibackup-dashboard.service \
+    systemd/raspibackup-dashboard.timer /etc/systemd/system/
+sudoedit /etc/default/raspibackup-dashboard
+```
+
+Use your actual Graylog host and port in place of this example.
+
+```ini
+GRAYLOG_HOST=graylog.example.net
+GRAYLOG_PORT=5140
+```
+
+Check the journal summary locally, then start the collector and enable its
+timer.
+
+```bash
+sudo /usr/local/libexec/raspibackup-dashboard --dry-run
+sudo systemd-analyze verify /etc/systemd/system/raspibackup-dashboard.service \
+    /etc/systemd/system/raspibackup-dashboard.timer
+sudo systemctl daemon-reload
+sudo systemctl start raspibackup-dashboard.service
+sudo systemctl enable --now raspibackup-dashboard.timer
+sudo journalctl -u raspibackup-dashboard.service -n 15 --no-pager
+```
+
+On its first run, the collector backfills completed runs from the last
+45 days that are still in the Pi's journal. It keeps published run IDs in
+`/var/lib/raspibackup-dashboard/published.json`. Preserve that file when
+reconnecting to the same Graylog history. If the Graylog index is rebuilt
+without those records, move the state file aside before running the collector
+again to replay the available journal history.
+
+Import the dashboard and select the Graylog OpenSearch data source on the
+Grafana side. [Raspberry Pi 4 dashboard restore instructions](https://git.kf7.dev/ak/grafana-homelab/src/branch/main/README.md#raspberry-pi-4)
